@@ -44,72 +44,96 @@ function Resolve-IProtectError {
         Write-Output $httpErrorObj
     }
 }
-function Get-JSessionID {
+
+function Get-IProtectAuthenticationContext {
     [CmdletBinding()]
     param ()
 
-    $splatParams = @{
-        Uri                = "$($actionContext.Configuration.BaseUrl)/xmlsql"
-        Method             = 'Post'
-        Headers            = @{
-            'Content-Type' = 'application/x-www-form-urlencoded'
-        }
-        UseBasicParsing    = $true
-        TimeoutSec         = 60
-        MaximumRedirection = 0
-        SessionVariable    = 'WebSession'
-    }
     try {
-        Write-Information 'Getting Get-JSessionID'
-        $requestResult = Invoke-WebRequest @splatParams -ErrorAction SilentlyContinue
-        if ($null -ne $requestResult.Headers) {
-            if ($null -ne $requestResult.Headers['Set-Cookie'] ) {
-                $authorizationCookie = $requestResult.Headers['Set-Cookie']
+        Write-Information 'Authenticating with IProtect'
 
-                if ($authorizationCookie.IndexOf(';') -gt 0) {
-                    $jSessionId = $authorizationCookie.Substring(0, $authorizationCookie.IndexOf(';'))
-                }
+        $baseUrl    = "$($actionContext.Configuration.BaseUrl)/Webcontrols"
+        $xmlBody    = '<?xml version="1.0" encoding="UTF-8"?><query><sql>select VERSION from IEDATA</sql></query>'
+        $webSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+
+        # Trigger CSRF challenge
+        try {
+            $null = Invoke-WebRequest `
+                -Uri "$baseUrl/xmlsql" `
+                -Method POST `
+                -ContentType 'application/xml' `
+                -Body $xmlBody `
+                -WebSession $webSession `
+                -UseBasicParsing `
+                -ErrorAction Stop
+        }
+        catch {
+            if ($_.Exception.Response.StatusCode.value__ -ne 403) {
+                throw
             }
         }
-        Write-Output $WebSession, $jSessionId
-    }
-    catch {
-        $PSCmdlet.ThrowTerminatingError($_)
-    }
-}
 
-function Confirm-AuthenticationResult {
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory)]
-        [string]
-        $JSessionID,
+        $xsrfToken = (
+            $webSession.Cookies.GetCookies("$baseUrl/") |
+            Where-Object Name -eq 'Host-X-XSRF-TOKEN'
+        ).Value
 
-        [Parameter(Mandatory)]
-        $WebSession
-    )
-    Write-Information 'Authenticate with the IProtect'
-    $encodedPassword = [System.Web.HttpUtility]::UrlEncode($actionContext.Configuration.Password)
-    $splatParams = @{
-        Uri                = "$($actionContext.Configuration.BaseUrl)/j_security_check"
-        Method             = 'POST'
-        Headers            = @{
-            'Content-Type' = 'application/x-www-form-urlencoded'
-            'Cookie'       = $JSessionID
+        if (-not $xsrfToken) {
+            throw 'No Host-X-XSRF-TOKEN received during initial authentication.'
         }
-        UseBasicParsing    = $true
-        MaximumRedirection = 0
-        Body               = "&j_username=$($actionContext.Configuration.UserName)&j_password=$encodedPassword"
-        WebSession         = $WebSession
-    }
-    try {
-        $authenticationResult = Invoke-WebRequest @splatParams -ErrorAction SilentlyContinue
-        if ($authenticationResult.Headers.Location -like '*Webcontrols/login_error.html') {
+
+        # Retry with token
+        $null = Invoke-WebRequest `
+            -Uri "$baseUrl/xmlsql" `
+            -Method POST `
+            -ContentType 'application/xml' `
+            -Body $xmlBody `
+            -Headers @{
+                'X-XSRF-TOKEN' = $xsrfToken
+            } `
+            -WebSession $webSession `
+            -UseBasicParsing `
+            -ErrorAction Stop
+
+        # Login
+        $authenticationResult = Invoke-WebRequest `
+            -Uri "$baseUrl/j_security_check" `
+            -Method POST `
+            -ContentType 'application/x-www-form-urlencoded' `
+            -Headers @{
+                'X-XSRF-TOKEN' = $xsrfToken
+            } `
+            -WebSession $webSession `
+            -UseBasicParsing `
+            -Body ('j_username={0}&j_password={1}&_csrf={2}&_crsf={2}' -f `
+                [uri]::EscapeDataString($actionContext.Configuration.UserName),
+                [uri]::EscapeDataString($actionContext.Configuration.Password),
+                [uri]::EscapeDataString($xsrfToken)) `
+            -ErrorAction Stop
+
+        # A failed login is redirected to the login error page, which also returns status 200
+        $responseUri = $authenticationResult.BaseResponse.ResponseUri
+        if ($null -eq $responseUri) {
+            $responseUri = $authenticationResult.BaseResponse.RequestMessage.RequestUri # PowerShell 7
+        }
+        if ("$responseUri" -like '*login_error.html*') {
             throw 'Authentication failed with error [Invalid username and/or password or not licensed]'
         }
-        if (-Not ($authenticationResult.StatusCode -eq 302)) {
-            throw "Authentication failed with error [$($authenticationResult.StatusCode)]"
+
+        # Token is renewed after login
+        $newXsrfToken = (
+            $webSession.Cookies.GetCookies("$baseUrl/") |
+            Where-Object Name -eq 'Host-X-XSRF-TOKEN'
+        ).Value
+
+        if (
+            -not $newXsrfToken -or
+            $authenticationResult.StatusCode -ne 200
+        ) {
+            throw 'Authentication with IProtect failed.'
         }
+
+        Write-Output $webSession, $newXsrfToken
     }
     catch {
         $PSCmdlet.ThrowTerminatingError($_)
@@ -121,7 +145,7 @@ function Invoke-IProtectQuery {
     param (
         [Parameter()]
         [string]
-        $JSessionID,
+        $XsrfToken,
 
         [Parameter()]
         $WebSession,
@@ -134,9 +158,9 @@ function Invoke-IProtectQuery {
         [string]
         $QueryType
     )
-    if ($null -eq $JSessionID ) {
-        throw 'JSessionID parameter is required to execute the query'
-    }
+    if ([string]::IsNullOrWhiteSpace($XsrfToken)) {
+    throw 'XsrfToken parameter is required to execute the query'
+	}
     if ($null -eq $WebSession) {
         throw 'WebSession parameter is required to execute the query'
     }
@@ -152,11 +176,11 @@ function Invoke-IProtectQuery {
     }
 
     $splatParams = @{
-        Uri                = "$($actionContext.Configuration.BaseUrl)/xmlsql"
+		Uri                = "$($actionContext.Configuration.BaseUrl)/Webcontrols/xmlsql"
         Method             = 'POST'
         Headers            = @{
             'Accept' = 'text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2'
-            'Cookie' = $JSessionID
+			'X-XSRF-TOKEN'  = $XsrfToken
         }
         UseBasicParsing    = $true
         MaximumRedirection = 0
@@ -228,7 +252,7 @@ function Invoke-Logout {
     param (
         [Parameter()]
         [string]
-        $JSessionID,
+        $XsrfToken,
         
         [Parameter()]
         $WebSession
@@ -236,11 +260,11 @@ function Invoke-Logout {
 
     $headers = @{
         'Accept' = 'text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2'
-        'Cookie' = $JSessionID
+		'X-XSRF-TOKEN'  = $XsrfToken
     }
     $body = "<?xml version=`"1.0`" encoding=`"UTF-8`"?><LOGOUT></LOGOUT>"
     $splatWebRequestParameters = @{
-        Uri             = $actionContext.Configuration.BaseUrl + "/xmlsql"
+        Uri             = $actionContext.Configuration.BaseUrl + "/Webcontrols/xmlsql"
         Method          = 'Post'
         Headers         = $headers
         UseBasicParsing = $true
@@ -264,7 +288,7 @@ function Get-IProtectDepartment {
     param (
         [Parameter()]
         [string]
-        $JSessionID,
+        $XsrfToken,
 
         [Parameter()]
         $WebSession,
@@ -284,7 +308,7 @@ function Get-IProtectDepartment {
         WHERE TABLEDEPARTMENT.NAME = '$($Account.DepartmentId)'"
 
     $splatGetDepartments = @{
-        JSessionID = $jSessionID
+        XsrfToken = $xsrfToken
         WebSession = $webSession
         Query      = $queryGetDepartments
         QueryType  = 'query'
@@ -309,7 +333,7 @@ function Get-IProtectAutorizationGroup {
     param (
         [Parameter()]
         [string]
-        $JSessionID,
+        $XsrfToken,
 
         [Parameter()]
         $WebSession,
@@ -329,7 +353,7 @@ function Get-IProtectAutorizationGroup {
         WHERE TABLEHSGROUP.NAME = '$($Account.HsId)'"
 
     $splatGetHsGroup = @{
-        JSessionID = $jSessionID
+        XsrfToken = $xsrfToken
         WebSession = $webSession
         Query      = $queryGetHsGroup
         QueryType  = 'query'
@@ -354,7 +378,7 @@ function Get-IProtectFreeSelectField {
     param (
         [Parameter()]
         [string]
-        $JSessionID,
+        $XsrfToken,
 
         [Parameter()]
         $WebSession,
@@ -377,7 +401,7 @@ function Get-IProtectFreeSelectField {
         FROM customtext TABLECUSTOMTEXT"
 
     $splatGetCustomFields = @{
-        JSessionID = $jSessionID
+        XsrfToken = $xsrfToken
         WebSession = $webSession
         Query      = $queryGetCustomFields
         QueryType  = 'query'
@@ -406,8 +430,7 @@ try {
     if ([string]::IsNullOrEmpty($($actionContext.References.Account))) {
         throw 'The account reference could not be found'
     }
-    $webSession, $jSessionID = Get-JSessionID
-    $null = Confirm-AuthenticationResult -JSessionID $jSessionID -WebSession $webSession
+	$webSession, $xsrfToken = Get-IProtectAuthenticationContext
 
     Write-Information 'Verifying if a IProtect account exists'
     $queryGetPerson = "
@@ -434,7 +457,7 @@ try {
         TABLEPERSON.personID = $($actionContext.References.Account)"
 
     $splatGetPerson = @{
-        JSessionID = $jSessionID
+        XsrfToken = $xsrfToken
         WebSession = $webSession
         Query      = $queryGetPerson
         QueryType  = 'query'
@@ -444,7 +467,7 @@ try {
 
     if ($actionContext.Data.Person.PSObject.Properties.Name -Contains 'DepartmentId') {
         $splatGetDepartment = @{
-            JSessionID = $jSessionID
+            XsrfToken = $xsrfToken
             WebSession = $webSession
             Account    = [ref]$actionContext.Data.Person
         }
@@ -453,7 +476,7 @@ try {
 
     if ($actionContext.Data.Person.PSObject.Properties.Name -Contains 'HsId') {
         $splatGetHsGroup = @{
-            JSessionID = $jSessionID
+            XsrfToken = $xsrfToken
             WebSession = $webSession
             Account    = [ref]$actionContext.Data.Person
         }
@@ -462,7 +485,7 @@ try {
 
     if ($actionContext.Data.Person.PSObject.Properties.Name -Contains 'FreeSelect7') {
         $splatGetFreeSelect7 = @{
-            JSessionID = $jSessionID
+            XsrfToken = $xsrfToken
             WebSession = $webSession
             Account    = [ref]$actionContext.Data.Person
             Field      = 'FreeSelect7'
@@ -472,7 +495,7 @@ try {
 
     if ($actionContext.Data.Employee.PSObject.Properties.Name -Contains 'DepartmentId') {
         $splatGetDepartment = @{
-            JSessionID = $jSessionID
+            XsrfToken = $xsrfToken
             WebSession = $webSession
             Account    = [ref]$actionContext.Data.Employee
         }
@@ -481,7 +504,7 @@ try {
 
     if ($actionContext.Data.Employee.PSObject.Properties.Name -Contains 'HsId') {
         $splatGetHsGroup = @{
-            JSessionID = $jSessionID
+            XsrfToken = $xsrfToken
             WebSession = $webSession
             Account    = [ref]$actionContext.Data.Employee
         }
@@ -602,7 +625,7 @@ try {
                     Write-Information "Updating IProtect Person account with accountReference: [$($actionContext.References.Account)]"
                     
                     $splatUpdateUser = @{
-                        JSessionID = $jSessionID
+                        XsrfToken = $xsrfToken
                         WebSession = $webSession
                         Query      = $updateQueryPerson
                         QueryType  = 'update'
@@ -648,7 +671,7 @@ try {
                     Write-Information "Updating IProtect Employee account with accountReference: [$($actionContext.References.Account)]"
 
                     $splatUpdateEmployee = @{
-                        JSessionID = $jSessionID
+                        XsrfToken = $xsrfToken
                         WebSession = $webSession
                         Query      = $updateQueryEmployee
                         QueryType  = 'update'
@@ -710,7 +733,7 @@ catch {
 finally {
     if ($null -ne $WebSession) {
         $splatLogout = @{
-            JSessionID = $jSessionID
+            XsrfToken = $xsrfToken
             WebSession = $webSession
         }
         $null = Invoke-logout @splatLogout

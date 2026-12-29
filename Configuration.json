@@ -23,10 +23,10 @@
   {
     "key": "BaseUrl",
     "type": "input",
-    "defaultValue": "https://<url>/Webcontrols",
+    "defaultValue": "https://<url>",
     "templateOptions": {
       "label": "BaseUrl",
-      "description": "The URL to the API.",
+      "description": "The URL to the API, without /Webcontrols.",
       "required": true
     }
   }

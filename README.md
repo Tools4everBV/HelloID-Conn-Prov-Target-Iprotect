@@ -23,6 +23,7 @@
     - [Available lifecycle actions](#available-lifecycle-actions)
     - [Field mapping](#field-mapping)
   - [Remarks](#remarks)
+    - [Authentication (IProtect 10.2 and higher)](#authentication-iprotect-102-and-higher)
     - [AccessKeys Not Managed](#accesskeys-not-managed)
     - [Employee and Person Account](#employee-and-person-account)
     - [Correlation on FirstName and (Last) Name](#correlation-on-firstname-and-last-name)
@@ -66,6 +67,9 @@ An IProtect account ("systeemgebruiker") must be created with sufficient rights 
 Make sure that the box "Synchronisatie Beheerder" is checked in the "Detail Systeemgebruiker", and that the account has sufficient rights to query and update the IProtect database.
 - To verify this: login into the web GUI of IProtect with this account and check: The ability to successfully query the accesskey, employee and user tables with this account
 
+- **IProtect version and CSRF protection**:<br>
+The connector requires IProtect version 10.2 or higher with Cross-site request forgery (CSRF) protection enabled. This setting can be found in IProtect under: _Installation | Settings | System parameters | Cross-site request forgery | Protection_. See [Authentication (IProtect 10.2 and higher)](#authentication-iprotect-102-and-higher).
+
 - **Local Agent**:<br>
 The connector should be run from a local agent.
 
@@ -83,7 +87,7 @@ The following settings are required to connect to the API.
 | -------- | --------------------------------------------------------- | --------- |
 | UserName | The UserName to connect to the API                        | Yes       |
 | Password | The Password to connect to the API                        | Yes       |
-| BaseUrl  | The URL to the API ( https://`<ip`>:`<port`>/Webcontrols) | Yes       |
+| BaseUrl  | The URL to the API, without /Webcontrols (https://`<ip`>:`<port`>) | Yes       |
 
 ### Correlation configuration
 
@@ -123,6 +127,19 @@ The following lifecycle actions are available:
 The field mapping can be imported by using the _fieldMapping.json_ file.
 
 ## Remarks
+### Authentication (IProtect 10.2 and higher)
+As of version 10.2, IProtect supports CSRF protection. When this is enabled, a session cookie (`JSESSIONID`) alone is no longer sufficient: each XMLSQL request must also contain a valid XSRF token. The authentication in all scripts has been changed accordingly and works as follows:
+
+1. The connector sends an initial request to `/Webcontrols/xmlsql`. IProtect responds with a `403 (Forbidden)` and returns the cookies `JSESSIONID` and `Host-X-XSRF-TOKEN`. This 403 is expected.
+2. The request is repeated with the token in the `X-XSRF-TOKEN` header.
+3. The connector logs in on `/Webcontrols/j_security_check` with the username, password and token.
+4. IProtect renews the token after the login. The new token is used in the `X-XSRF-TOKEN` header for all subsequent queries and the logout.
+
+Keep the following in mind:
+- **CSRF protection must be enabled.** If IProtect does not return a token, because the protection is disabled or the version is lower than 10.2, the connector stops with the error `No Host-X-XSRF-TOKEN received during initial authentication.`
+- **The BaseUrl has changed.** The scripts now add `/Webcontrols` to the URL themselves. When upgrading from an earlier version of the connector, remove `/Webcontrols` from the `BaseUrl` in the HelloID configuration.
+- **Update all scripts at the same time**, including the permission scripts, because they share the same `BaseUrl`.
+
 ### AccessKeys Not Managed
 - The scope of the connector is to manage Persons and Employees, as well as perform grants, revokes, and enable or disable linked AccessKeys. However, managing AccessKeys—such as creating, updating, or linking them—is **NOT** in scope.
 - This also means that when a person receives a new or additional AccessKey, the AccessKey must be manually enabled, and the permissions should be copied from the existing key.
@@ -163,13 +180,14 @@ Reboarding an employee after they are deleted from HelloID is supported, with on
 
 The following endpoints are used by the connector
 
-| Endpoint          | Description                      |
-| ----------------- | -------------------------------- |
-| /xmlsql           | Session cookie and all sql calls |
-| /j_security_check | Session login                    |
+| Endpoint                      | Description                                          |
+| ----------------------------- | ---------------------------------------------------- |
+| /Webcontrols/xmlsql           | Session cookie, XSRF token, all sql calls and logout |
+| /Webcontrols/j_security_check | Session login                                        |
 
 ### API documentation
 - "iProtect API v2.10.doc   Description of the xmlsql api, used for generic sql queries and updates
+- "IPROTECT - XML API v2.19"   Description of the authentication with CSRF protection. This document is not included in this repository and can be requested from the supplier
 - "Jdbc handleiding v0.3.pdf"   Some info regarding the (limitations of) the supported sql
 
 ## Getting help
